@@ -7,6 +7,48 @@ import * as tc from '@actions/tool-cache';
 type FileNameDict = {[key: string]: string};
 type FileReplaceInfo = {[key: string]: {[key: string]: string}};
 
+// Windows service script that waits until the service reaches the requested state and reports the result.
+// The scripts shipped with yajsw only send the request and return, so the caller cannot tell whether it finished.
+// {action} is the wrapper option (-t start, -p stop), {state} is the state to wait for.
+// The wrapper output is shown so that a failed request (e.g. no administrator rights) explains itself.
+// findstr is used because "find" may resolve to another program of the same name on PATH (e.g. Git).
+const waitBat: string = `@echo off
+setlocal
+pushd %~dp0
+call setenv.bat
+call %wrapper_bat% {action} %conf_file%
+popd
+
+set name={name}
+sc query "%name%" >nul 2>nul
+if errorlevel 1 (
+    echo Service %name% is not installed.
+    exit /b 1
+)
+
+echo Waiting for service %name% to be {state} ...
+set /a waited=0
+:wait
+sc query "%name%" | findstr /c:"{state}" >nul
+if not errorlevel 1 goto done
+if %waited% geq {limit} goto timeout
+ping -n 2 127.0.0.1 >nul
+set /a waited+=1
+goto wait
+
+:done
+echo Service %name% is {state}. (%waited% s)
+exit /b 0
+
+:timeout
+echo Service %name% is not {state} after {limit} seconds. Current state:
+sc query "%name%"
+exit /b 1
+`;
+
+const splitInput = (value: string, separator: RegExp): string[] =>
+    value.split(separator).map((item: string): string => item.trim()).filter((item: string): boolean => item !== '');
+
 (async (): Promise<void> => {
   try {
     const latestVersion: string = '13.10';
@@ -86,7 +128,11 @@ type FileReplaceInfo = {[key: string]: {[key: string]: string}};
     };
 
     for (const key in renameFileDict) {
-      fs.rename(path.join(distPath, 'bin', key), path.join(distPath, 'bin', renameFileDict[key]), () => {});
+      // Renamed synchronously: later steps read and overwrite files by their new names.
+      const fromPath: string = path.join(distPath, 'bin', key);
+      if (fs.existsSync(fromPath)) {
+        fs.renameSync(fromPath, path.join(distPath, 'bin', renameFileDict[key]));
+      }
     }
 
     console.log('Delete unnecessary files...');
@@ -204,9 +250,34 @@ type FileReplaceInfo = {[key: string]: {[key: string]: string}};
     newData = newData.replace(/wrapper.ntservice.name=yajsw/g, 'wrapper.ntservice.name=' + serviceName);
     newData = newData.replace(/wrapper.ntservice.displayname=yajsw/g, 'wrapper.ntservice.displayname=' + serviceName);
     newData = newData.replace(/wrapper.ntservice.description=yajsw/g, 'wrapper.ntservice.description=' + serviceName);
-    newData = newData.replace(/#wrapper.java.maxmemory=64/g, 'wrapper.java.maxmemory=' + maxMemory);
 
-    if (mainClass) {
+    // When app-image is set, yajsw starts that executable instead of a Java application,
+    // so the Java inputs (main class, jar, VM options, max memory) are not applied.
+    const appImage: string = core.getInput('app-image');
+
+    if (!appImage) {
+      newData = newData.replace(/#wrapper.java.maxmemory=64/g, 'wrapper.java.maxmemory=' + maxMemory);
+    }
+
+    if (appImage) {
+      const lines: string[] = [`wrapper.image=${appImage}`];
+
+      // One argument per line, so that an argument may contain spaces.
+      splitInput(core.getInput('app-parameters'), /\r?\n/).forEach((item: string, index: number): void => {
+        lines.push(`wrapper.app.parameter.${index + 1}=${item}`);
+      });
+      splitInput(core.getInput('app-env'), /\r?\n/).forEach((item: string): void => {
+        if (!/^[^=\s]+=/.test(item)) {
+          throw new Error(`app-env: expected KEY=VALUE but got "${item}"`);
+        }
+        lines.push(`wrapper.app.env.${item}`);
+      });
+      lines.push(...splitInput(core.getInput('wrapper-properties'), /\r?\n/));
+
+      // The values contain "$", so they are passed through a function to keep them literal.
+      newData = newData.replace(/wrapper.java.app.mainclass=/g, '#wrapper.java.app.mainclass=');
+      newData = newData.replace(/#wrapper.image=/g, () => lines.join('\n'));
+    } else if (mainClass) {
       newData = newData.replace(/wrapper.java.app.mainclass=/g, 'wrapper.java.app.mainclass=' + mainClass);
       newData = newData.replace(/#wrapper.java.classpath.1=/g, 'wrapper.java.classpath.1=${wrapper_home}/../lib/*.jar');
       newData = newData.replace(/# wrapper.java.library.path.1=..\/lib/g, 'wrapper.java.library.path.1=${wrapper_home}/../lib');
@@ -215,7 +286,7 @@ type FileReplaceInfo = {[key: string]: {[key: string]: string}};
       newData = newData.replace(/#wrapper.java.app.jar=/g, 'wrapper.java.app.jar=${wrapper_home}/../' + jarFile);
     }
 
-    if (vmOptions) {
+    if (vmOptions && !appImage) {
       const params: string[] = [];
 
       vmOptions.split(' ').forEach((item: string, index: number): void => {
@@ -226,6 +297,26 @@ type FileReplaceInfo = {[key: string]: {[key: string]: string}};
     }
 
     await fsPromise.writeFile(path.join(distPath, 'wrapper/conf/wrapper.conf'), newData);
+
+    // getBooleanInput rejects anything but a YAML boolean, so a typo fails the step instead of being ignored.
+    if (core.getInput('wait-service-scripts') && core.getBooleanInput('wait-service-scripts')) {
+      console.log('Write the service scripts that wait for the service state...');
+
+      const waitScripts: string[][] = [
+        ['start-service.bat', '-t', 'RUNNING'],
+        ['stop-service.bat', '-p', 'STOPPED']
+      ];
+
+      for (const [file, action, state] of waitScripts) {
+        const text: string = waitBat
+            .replace(/\{action\}/g, () => action)
+            .replace(/\{state\}/g, () => state)
+            .replace(/\{name\}/g, () => serviceName)
+            .replace(/\{limit\}/g, () => '90');
+
+        await fsPromise.writeFile(path.join(distPath, 'bin', file), text.split('\n').join('\r\n'));
+      }
+    }
   } catch (err: any) {
     core.setFailed(err.message);
   }

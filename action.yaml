@@ -28,6 +28,21 @@ inputs:
     description: 'Java Maximum Heap Size'
     required: false
     default: '8192'
+  app-image:
+    description: 'Executable of a non-Java application (wrapper.image). When set, the java-app-* / java-vm-options / java-max-memory inputs are ignored'
+    required: false
+  app-parameters:
+    description: 'Arguments of the non-Java application, one per line (wrapper.app.parameter.N)'
+    required: false
+  app-env:
+    description: 'Environment variables of the non-Java application, one KEY=VALUE per line (wrapper.app.env.KEY)'
+    required: false
+  wrapper-properties:
+    description: 'Additional wrapper.conf properties, one per line. Used only with app-image'
+    required: false
+  wait-service-scripts:
+    description: "Set 'true' to replace start-service.bat and stop-service.bat with versions that wait until the Windows service is RUNNING / STOPPED"
+    required: false
 runs:
   using: 'node16'
   main: 'dist/index.js'
